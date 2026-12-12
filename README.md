@@ -1,10 +1,10 @@
 # Knowledge Distillation
 
-A Rust reference implementation of next-token knowledge distillation. It trains a
-single-block, single-head causal transformer student on CPU with Candle. A teacher
-model runs separately and provides cached logits. Use full training to update all
-student weights, or initialize from a compatible student checkpoint and train
-low-rank adapters on the query and value projections.
+Train a causal language model in Rust with Candle using next-token cross-entropy,
+cached teacher logits, or both. Load a supported Hugging Face SafeTensors
+checkpoint for full training or LoRA. Llama GGUF students support CPU LoRA
+directly on a frozen quantized base. A small from-scratch transformer is
+included for experiments with the loss and optimizer.
 
 ## Run locally
 
@@ -46,7 +46,182 @@ distribution, both softened at the same temperature for the KL term. The KL
 term is scaled by temperature squared. Use `--hard-weight 0` for pure
 distillation or `--hard-weight 1` for pure cross-entropy.
 
-The CLI reads the dataset into memory and expects dense teacher logits. It is
-intended for small CPU experiments. Teacher inference, tokenizer integration,
-external checkpoint conversion, and distributed training are outside this
-implementation's scope.
+The trainer currently keeps the dataset in host memory. For cached distillation,
+the teacher logits are dense, so memory use grows with both sequence length and
+vocabulary size. Training runs in a single process.
+
+## Train a pretrained student
+
+Place a compatible Hugging Face model in a local directory with `config.json`
+and either `model.safetensors` or a SafeTensors shard index and all its shards.
+For text data, also include `tokenizer.json`. The trainer accepts JSONL records
+with a `text` field and tokenizes the text with the student tokenizer. This path
+uses next-token cross-entropy and works with text produced by a teacher with a
+different tokenizer. The cached-logit format above also works with pretrained
+students and requires matching teacher and student token IDs.
+
+```sh
+cargo run --locked -- train-hf --model models/student --data teacher-text.jsonl \
+  --output checkpoints/student --lora-rank 8
+
+cargo run --locked -- predict-hf --model checkpoints/student 1,2,3
+```
+
+Omit `--lora-rank` to update all model parameters. LoRA trains query and value
+projections for separate Q/K/V architectures and the fused Q/K/V projection
+for Phi-3. The output directory contains merged Hugging Face weights that can
+be reloaded for inference or another training run. Training uses F32 weights
+and activations by default on CPU and keeps the tokenized dataset in memory. Select CUDA with
+`cargo run --locked --features cuda -- train-hf ... --cuda` on a machine with
+a supported CUDA toolkit and device.
+
+Compatibility follows the architecture and tensor layout in the checkpoint.
+The dense text backends recognize Llama, Phi-3, first-generation Gemma,
+Mistral, Qwen2, and Qwen3. A DeepSeek distill checkpoint that uses Llama or
+Qwen can use the corresponding backend. The pretrained trainer also accepts
+`{"tokens":[1,2,3]}` records for hard targets alone. Teacher logits and
+student IDs must have the same vocabulary and token ordering.
+
+### DeepSeek-V3 and Kimi-K2 sparse MoE
+
+`train-hf` and `predict-hf` recognize `deepseek_v3` and `kimi_k2`.
+They implement multi-head latent attention, dense initial layers, routed and
+shared SwiGLU experts, grouped sigmoid routing, and default or YaRN rotary
+positions. The correction bias selects experts. The original sigmoid scores
+supply the mixture weights and their gradients.
+
+Both packed and per-expert SafeTensors layouts work. LoRA targets
+`q_b_proj` (or `q_proj` for direct queries) and `kv_b_proj`. Full training
+also updates the router and the experts used by the batch. The loader accepts
+floating-point weights and dynamic block-scaled E4M3FN FP8 weights with
+floating-point `weight_scale_inv` tensors. For FP8, it expands the weights
+on the host, computes in F32 and saves a floating-point checkpoint. Budget
+memory for the entire model, including inactive experts, and for optimizer
+state when using full training. The tests use reduced-size instances of both
+layouts. Full-scale DeepSeek and Kimi models require much larger hardware.
+
+### Qwen3.5 9B
+
+Pass the locally downloaded `Qwen/Qwen3.5-9B` directory to `train-hf`.
+The backend reads the text decoder from the original checkpoint layout and also
+accepts standalone `qwen3_5_text` checkpoints. It uses the configured order of
+Gated DeltaNet and gated full-attention layers, including partial RoPE for text.
+LoRA targets the DeltaNet input QKV projection and the full-attention query
+and value projections. LoRA preserves the vision encoder and any multi-token
+prediction weights.
+
+```sh
+cargo run --locked --features cuda -- train-hf \
+  --model models/Qwen3.5-9B --data teacher-text.jsonl \
+  --output checkpoints/qwen35-9b --lora-rank 8 --context 128 --cuda
+```
+
+Qwen3.5 uses BF16 base computation by default for CUDA LoRA and F32 adapter
+parameters. On CPU, the trainer loads F32 or BF16 checkpoint files with F32
+computation. Full fine-tuning uses F32. This implementation trains on one
+unpadded sequence at a time and computes DeltaNet recurrence in chunks with
+differentiable Candle operations. Multi-token prediction heads are carried
+through export. The training objective predicts the next token.
+
+The published 9B weights and CUDA path have yet to be benchmarked. The CPU
+test builds a small Transformers checkpoint with three DeltaNet layers and
+one full-attention layer and verifies LoRA, sharded loading, and inference parity.
+Run it in a Python environment with PyTorch 2.7+ and Transformers 5.3.0.
+
+```sh
+cargo build --locked
+python tests/qwen35_smoke.py
+```
+
+### Qwen3.5 still-image distillation
+
+Prepare one JSONL manifest row per sequence, with image paths relative to the
+manifest. The tokenized prompt should contain the checkpoint's usual vision
+start, image pad, and vision end markers. Supply one image pad for each image.
+The manifest accepts either `text` or pretokenized `tokens`.
+
+```json
+{"text":"<|vision_start|><|image_pad|><|vision_end|> Describe the image. A red square.","images":["red.png"]}
+```
+
+```sh
+python tools/prepare_qwen35_images.py --model models/Qwen3.5-9B \
+  --manifest images.jsonl --output image-patches.jsonl
+cargo run --locked -- train-hf --model models/Qwen3.5-9B --data image-patches.jsonl \
+  --output checkpoints/qwen35-images --lora-rank 8 --context 2048
+head -n 1 image-patches.jsonl > one-image.json
+cargo run --locked -- predict-image --model checkpoints/qwen35-images --record one-image.json
+```
+
+The preparation script uses Pillow, Transformers 5.3.0 and the local image
+processor to resize and normalize pixels. Rust runs patch projection,
+interpolated position embeddings, vision attention, patch merging and the
+text decoder with interleaved three-axis RoPE. Size `--context` for the
+expanded token sequence. Full training updates the vision and text weights.
+LoRA updates the text adapters. Both objectives exclude image placeholders
+from the next-token targets.
+
+For soft distillation, include `teacher_logits` aligned to the **expanded**
+sequence, with one row per next-token target. Generate these logits using
+the same image and token alignment. Use a prefix ending at the prompt for
+next-token inference. This input path supports still images.
+
+## Direct GGUF LoRA
+
+`train-gguf` accepts a single Llama GGUF and JSONL token IDs from the base
+model's tokenizer, optionally with dense teacher logits. It runs packed CPU
+matrix products and trains query and value adapters. The backward pass
+dequantizes blocks of output rows for the input gradient. Only the selected
+token embedding rows are expanded for lookup.
+
+```sh
+cargo run --locked -- train-gguf --model llama-q4_0.gguf --data teacher-ids.jsonl \
+  --output checkpoints/gguf-adapter --context 128 --lora-rank 8
+cargo run --locked -- predict-gguf --model llama-q4_0.gguf \
+  --adapter checkpoints/gguf-adapter 1,2,3
+```
+
+The adapter directory contains SafeTensors weights and the SHA-256 of the
+base GGUF. Reload it with this CLI and the matching base file. CPU checkpoint
+tests cover Q4_0, Q8_0, Q4_K_M, Q5_K_M and Q6_K, including mixed tensor types
+and tied output embeddings.
+
+## Use GGUF through llama.cpp
+
+Start a compatible `llama-server` with the GGUF teacher, then pass a JSONL file
+with one `{"prompt":"..."}` record per line. The generator writes the prompt
+followed by the completion in each `text` record.
+
+```sh
+llama-server --model teacher.gguf --port 3000
+```
+
+```sh
+cargo run --locked -- generate-text --prompts prompts.jsonl --output teacher-text.jsonl
+cargo run --locked -- export-gguf --model checkpoints/student \
+  --converter /path/to/llama.cpp/convert_hf_to_gguf.py --output student.gguf
+```
+
+Generation uses `curl` and the llama.cpp completion endpoint. Export invokes
+the upstream converter with `python3` and requires its Python dependencies and
+a converter-compatible tokenizer. The output uses F16 weights. Use
+`llama-quantize` to create a quantized base for `train-gguf`.
+
+## Reproduce the checkpoint checks
+
+Build the debug binary with `cargo build --locked`. The tests below create
+small checkpoints locally and compare CPU outputs with independent reference
+implementations. Install PyTorch 2.7+, Transformers 5.3.0, Pillow, and the
+llama.cpp `gguf` Python package (or add llama.cpp's `gguf-py` to `PYTHONPATH`).
+
+```sh
+cargo test --locked
+python tests/qwen35_smoke.py
+python tests/vision_smoke.py
+python tests/moe_smoke.py
+python tests/gguf_smoke.py
+```
+
+To include the three K-quant cases, run
+`python tests/gguf_smoke.py --llama-quantize /path/to/llama-quantize`.
+These cases were verified using llama.cpp b6000.

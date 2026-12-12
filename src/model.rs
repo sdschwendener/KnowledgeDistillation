@@ -100,12 +100,7 @@ impl Student {
         let scores = query
             .matmul(&key.t()?)?
             .affine((self.config.width as f64).sqrt().recip(), 0.)?;
-        let mask: Vec<_> = (0..length)
-            .flat_map(|row| {
-                (0..length).map(move |col| if col > row { f32::NEG_INFINITY } else { 0.0 })
-            })
-            .collect();
-        let mask = Tensor::from_vec(mask, (length, length), ids.device())?;
+        let mask = crate::decoder::causal_mask(length, None, ids.device())?;
         let attention = candle_nn::ops::softmax(&(scores + mask)?, D::Minus1)?;
         let x = (x + self.attention_out.forward(&attention.matmul(&value)?)?)?;
         let hidden = self

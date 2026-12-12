@@ -11,3 +11,9 @@ candle-nn = "=0.9.1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+safetensors = "0.4.5"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+sha2 = "0.10"
+
+[features]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]

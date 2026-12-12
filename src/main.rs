@@ -1,4 +1,12 @@
+mod decoder;
+mod deepseek;
+mod fp8;
+mod gguf;
 mod model;
+mod pretrained;
+mod quantized;
+mod qwen35;
+mod vision;
 
 use anyhow::{Context, Result, ensure};
 use candle_core::{D, DType, Device, Tensor};
@@ -22,6 +30,50 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Train(Train),
+    /// Generate JSONL text with a llama.cpp GGUF teacher.
+    GenerateText(gguf::Generate),
+    /// Export a Hugging Face checkpoint with the llama.cpp converter.
+    ExportGguf {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        converter: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Distill into a locally available Hugging Face SafeTensors student.
+    TrainHf(pretrained::Train),
+    /// Train LoRA adapters on a frozen GGUF Llama student using token-ID records.
+    TrainGguf(pretrained::Train),
+    /// Print next-token logits from a GGUF Llama base and optional adapter directory.
+    PredictGguf {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        adapter: Option<PathBuf>,
+        #[arg(required = true, value_delimiter = ',')]
+        tokens: Vec<u32>,
+    },
+    /// Print next-token logits from a locally available Hugging Face student.
+    PredictHf {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, value_enum)]
+        dtype: Option<pretrained::Precision>,
+        #[arg(long)]
+        cuda: bool,
+        #[arg(required = true, value_delimiter = ',')]
+        tokens: Vec<u32>,
+    },
+    /// Print next-token logits for one prepared Qwen3.5 image record.
+    PredictImage {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        record: PathBuf,
+        #[arg(long)]
+        cuda: bool,
+    },
     /// Print the next-token logits for an input prefix.
     Predict {
         #[arg(long)]
@@ -67,14 +119,13 @@ struct Example {
     teacher_logits: Vec<Vec<f32>>,
 }
 
-fn check_ids(ids: &[u32], config: Config) -> Result<()> {
+fn check_ids(ids: &[u32], vocab: usize, context: usize) -> Result<()> {
     ensure!(
-        !ids.is_empty() && ids.len() <= config.context,
-        "expected 1 to {} input tokens",
-        config.context
+        !ids.is_empty() && ids.len() <= context,
+        "expected 1 to {context} input tokens"
     );
     ensure!(
-        ids.iter().all(|&id| (id as usize) < config.vocab),
+        ids.iter().all(|&id| (id as usize) < vocab),
         "token ID outside vocabulary"
     );
     Ok(())
@@ -94,7 +145,7 @@ fn read_examples(path: &Path, config: Config) -> Result<Vec<(Tensor, Tensor, Ten
                 let example: Example = serde_json::from_str(&line?)?;
                 ensure!(example.tokens.len() >= 2, "expected at least two tokens");
                 let (targets, inputs) = example.tokens.split_last().unwrap();
-                check_ids(inputs, config)?;
+                check_ids(inputs, config.vocab, config.context)?;
                 ensure!(
                     (*targets as usize) < config.vocab,
                     "target token ID outside vocabulary"
@@ -278,7 +329,7 @@ fn train(args: Train) -> Result<()> {
 
 fn predict(checkpoint: &Path, tokens: &[u32]) -> Result<()> {
     let config = config_at(checkpoint)?;
-    check_ids(tokens, config)?;
+    check_ids(tokens, config.vocab, config.context)?;
     let mut base = VarMap::new();
     let mut adapters = VarMap::new();
     let student = build(config, &base, &adapters)?;
@@ -302,6 +353,30 @@ fn predict(checkpoint: &Path, tokens: &[u32]) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Train(args) => train(args),
+        Command::GenerateText(args) => gguf::generate(args),
+        Command::ExportGguf {
+            model,
+            converter,
+            output,
+        } => gguf::export(&model, &converter, &output),
+        Command::TrainGguf(args) => pretrained::train_gguf(args),
+        Command::PredictGguf {
+            model,
+            adapter,
+            tokens,
+        } => pretrained::predict_gguf(&model, adapter.as_deref(), &tokens),
+        Command::TrainHf(args) => pretrained::train(args),
+        Command::PredictHf {
+            model,
+            tokens,
+            dtype,
+            cuda,
+        } => pretrained::predict(&model, &tokens, dtype, cuda),
+        Command::PredictImage {
+            model,
+            record,
+            cuda,
+        } => pretrained::predict_image(&model, &record, cuda),
         Command::Predict { checkpoint, tokens } => predict(&checkpoint, &tokens),
     }
 }
