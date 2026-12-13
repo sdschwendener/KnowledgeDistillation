@@ -1,5 +1,5 @@
 //! Qwen3.5 text backbone. Each example starts with empty attention and recurrent state.
-use crate::decoder::{Adapter, Projection, causal_mask};
+use crate::decoder::{Adapter, Projection, apply_rope, causal_mask};
 use crate::vision;
 use anyhow::{Result, ensure};
 use candle_core::{D, DType, Tensor};
@@ -157,25 +157,6 @@ fn repeat_heads(input: &Tensor, repeats: usize) -> candle_core::Result<Tensor> {
         .reshape((heads * repeats, tokens, width))
 }
 
-fn apply_rope(input: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
-    let rotary = cos.dim(1)? * 2;
-    let rotated = candle_nn::rotary_emb::rope_slow(
-        &input.narrow(D::Minus1, 0, rotary)?.unsqueeze(0)?,
-        cos,
-        sin,
-    )?
-    .squeeze(0)?;
-    let tail = input.dim(D::Minus1)? - rotary;
-    if tail == 0 {
-        Ok(rotated)
-    } else {
-        Tensor::cat(
-            &[rotated, input.narrow(D::Minus1, rotary, tail)?],
-            D::Minus1,
-        )
-    }
-}
-
 struct FullAttention {
     q: Projection,
     k: Linear,
@@ -251,8 +232,9 @@ impl FullAttention {
             .reshape((length, self.kv_heads, self.width))?
             .transpose(0, 1)?;
         let groups = self.heads / self.kv_heads;
-        let queries = apply_rope(&queries, cos, sin)?.contiguous()?;
-        let keys = repeat_heads(&apply_rope(&keys, cos, sin)?, groups)?.contiguous()?;
+        let rotate = |x: &Tensor| apply_rope(&x.unsqueeze(0)?, cos, sin)?.squeeze(0);
+        let queries = rotate(&queries)?.contiguous()?;
+        let keys = repeat_heads(&rotate(&keys)?, groups)?.contiguous()?;
         let values = repeat_heads(&values, groups)?.contiguous()?;
         let scores = queries
             .matmul(&keys.t()?)?

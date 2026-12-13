@@ -17,6 +17,7 @@ pub struct Config {
     rms_norm_eps: f64,
     #[serde(default = "default_theta")]
     rope_theta: f64,
+    partial_rotary_factor: Option<f64>,
     rope_scaling: Option<RopeScaling>,
     rope_parameters: Option<RopeScaling>,
     sliding_window: Option<usize>,
@@ -37,6 +38,7 @@ struct RopeScaling {
     #[serde(alias = "type")]
     rope_type: String,
     rope_theta: Option<f64>,
+    partial_rotary_factor: Option<f64>,
     factor: Option<f64>,
     low_freq_factor: Option<f64>,
     high_freq_factor: Option<f64>,
@@ -59,9 +61,18 @@ fn frequencies(config: &Config, head_dim: usize) -> Result<Vec<f32>> {
         .and_then(|s| s.rope_theta)
         .unwrap_or(config.rope_theta);
     ensure!(theta.is_finite() && theta > 0., "invalid RoPE theta");
-    let common = (0..head_dim)
+    let fraction = scaling
+        .and_then(|s| s.partial_rotary_factor)
+        .or(config.partial_rotary_factor)
+        .unwrap_or(1.);
+    let rotary = (head_dim as f64 * fraction) as usize;
+    ensure!(
+        fraction <= 1. && rotary > 0 && rotary.is_multiple_of(2),
+        "invalid partial rotary width"
+    );
+    let common = (0..rotary)
         .step_by(2)
-        .map(|i| 1. / theta.powf(i as f64 / head_dim as f64));
+        .map(|i| 1. / theta.powf(i as f64 / rotary as f64));
     let Some(scaling) = scaling.filter(|s| s.rope_type != "default") else {
         return Ok(common.map(|frequency| frequency as f32).collect());
     };
@@ -95,6 +106,23 @@ fn frequencies(config: &Config, head_dim: usize) -> Result<Vec<f32>> {
 
 fn default_theta() -> f64 {
     10_000.
+}
+
+pub(crate) fn apply_rope(
+    input: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+) -> candle_core::Result<Tensor> {
+    let rotary = cos.dim(1)? * 2;
+    let rotated = candle_nn::rotary_emb::rope_slow(&input.narrow(D::Minus1, 0, rotary)?, cos, sin)?;
+    let tail = input.dim(D::Minus1)? - rotary;
+    if tail == 0 {
+        return Ok(rotated);
+    }
+    Tensor::cat(
+        &[rotated, input.narrow(D::Minus1, rotary, tail)?],
+        D::Minus1,
+    )
 }
 
 pub(crate) type Adapter<'a> = Option<(VarBuilder<'a>, usize, f64)>;
@@ -309,10 +337,6 @@ impl Decoder {
             None
         };
         ensure!(sliding_window != Some(0), "invalid sliding window");
-        ensure!(
-            config.rope_theta.is_finite() && config.rope_theta > 0.,
-            "invalid RoPE theta"
-        );
         let heads = config.num_attention_heads;
         let kv_heads = config.num_key_value_heads.unwrap_or(heads);
         let width = config.hidden_size;
@@ -439,7 +463,7 @@ impl Decoder {
         let device = base.device();
         let positions: Vec<_> = (0..context).map(|i| i as f32).collect();
         let angles = Tensor::from_vec(positions, (context, 1), device)?
-            .matmul(&Tensor::from_vec(frequency, (1, head_dim / 2), device)?)?;
+            .matmul(&Tensor::new(frequency.as_slice(), device)?.unsqueeze(0)?)?;
         Ok(Self {
             tokens,
             blocks,
@@ -496,8 +520,8 @@ impl Decoder {
                 q = q_norm.forward_diff(&q)?;
                 k = k_norm.forward_diff(&k)?;
             }
-            let q = candle_nn::rotary_emb::rope_slow(&q, &cos, &sin)?;
-            let k = repeat(candle_nn::rotary_emb::rope_slow(&k, &cos, &sin)?)?;
+            let q = apply_rope(&q, &cos, &sin)?;
+            let k = repeat(apply_rope(&k, &cos, &sin)?)?;
             let v = repeat(split(v, self.kv_heads)?)?;
             let scores = q
                 .matmul(&k.t()?)?
@@ -574,12 +598,12 @@ mod tests {
     #[test]
     fn merged_lora_reproduces_adapter_logits_for_separate_and_fused_projections() -> Result<()> {
         let device = Device::Cpu;
-        for model_type in ["llama", "phi3"] {
+        for (model_type, fraction) in [("llama", 1.), ("phi3", 1.), ("phi3", 0.5)] {
             let config: Config = serde_json::from_value(serde_json::json!({
                 "model_type": model_type, "vocab_size": 8, "hidden_size": 8,
                 "intermediate_size": 16, "num_hidden_layers": 1, "num_attention_heads": 2,
                 "num_key_value_heads": 1, "max_position_embeddings": 8,
-                "hidden_act": "silu", "rms_norm_eps": 1e-5
+                "hidden_act": "silu", "rms_norm_eps": 1e-5, "partial_rotary_factor": fraction
             }))?;
             let base = VarMap::new();
             let adapters = VarMap::new();
@@ -590,6 +614,7 @@ mod tests {
                 Some((builder(&adapters), 2, 4.)),
                 8,
             )?;
+            assert_eq!(model.cos.dim(1)?, (2. * fraction) as usize);
             let inputs = Tensor::new(&[1_u32, 2, 3], &device)?;
             let targets = Tensor::new(&[2_u32, 3, 4], &device)?;
             let before = model.forward(&inputs)?;

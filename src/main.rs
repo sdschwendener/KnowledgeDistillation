@@ -32,6 +32,8 @@ enum Command {
     Train(Train),
     /// Generate JSONL text with a llama.cpp GGUF teacher.
     GenerateText(gguf::Generate),
+    /// Cache raw next-token logits from a local HF or Llama GGUF teacher.
+    CacheTeacher(pretrained::Cache),
     /// Export a Hugging Face checkpoint with the llama.cpp converter.
     ExportGguf {
         #[arg(long)]
@@ -176,9 +178,15 @@ fn read_examples(path: &Path, config: Config) -> Result<Vec<(Tensor, Tensor, Ten
         .collect()
 }
 
+fn valid_scale(value: f64) -> bool {
+    let value = value as f32;
+    value.is_finite() && value > 0.
+}
+
 fn loss(
     student: &Tensor,
     teacher: &Tensor,
+    teacher_ids: Option<&Tensor>,
     targets: &Tensor,
     temperature: f64,
     hard: f64,
@@ -188,6 +196,11 @@ fn loss(
     }
     let student_log =
         candle_nn::ops::log_softmax(&student.affine(1. / temperature, 0.)?, D::Minus1)?;
+    // The student still competes with the entire vocabulary for top-k targets.
+    let student_log = match teacher_ids {
+        Some(ids) => student_log.gather(ids, D::Minus1)?,
+        None => student_log,
+    };
     let teacher_log =
         candle_nn::ops::log_softmax(&teacher.affine(1. / temperature, 0.)?, D::Minus1)?;
     let kl = (teacher_log.exp()? * (teacher_log - student_log)?)?
@@ -217,6 +230,47 @@ fn build(config: Config, base: &VarMap, adapters: &VarMap) -> Result<Student> {
     )?)
 }
 
+fn check_weight(name: &str, weight: &Tensor) -> Result<()> {
+    if weight.dtype().is_float() && weight.elem_count() > 0 {
+        // Check the final stored precision, including any overflow during LoRA merge.
+        let chunks = weight.elem_count().div_ceil(1024 * 1024);
+        for part in weight.detach().flatten_all()?.chunk(chunks, 0)? {
+            let finite = part
+                .abs()?
+                .lt(f64::INFINITY)?
+                .min_all()?
+                .to_scalar::<u8>()?;
+            ensure!(finite == 1, "non-finite checkpoint weight {name}");
+        }
+    }
+    Ok(())
+}
+
+fn save_vars(vars: &VarMap, path: PathBuf) -> Result<()> {
+    for (name, var) in vars.data().lock().unwrap().iter() {
+        check_weight(name, var)?;
+    }
+    Ok(vars.save(path)?)
+}
+
+fn save_checkpoint(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let name = output.file_name().context("invalid output directory")?;
+    let staging = output.with_file_name(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    fs::create_dir(&staging).with_context(|| format!("creating {}", staging.display()))?;
+    let result = write(&staging).and_then(|()| {
+        ensure!(!output.try_exists()?, "output directory already exists");
+        Ok(fs::rename(&staging, output)?)
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(staging);
+    }
+    result
+}
+
 fn train(args: Train) -> Result<()> {
     let config = Config {
         vocab: args.vocab,
@@ -239,17 +293,15 @@ fn train(args: Train) -> Result<()> {
         "LoRA rank must be between 1 and model width"
     );
     ensure!(
-        config.alpha.is_finite() && config.alpha > 0.,
-        "LoRA alpha must be finite and positive"
+        valid_scale(config.alpha / config.rank.unwrap_or(1) as f64),
+        "LoRA scale must be finite and positive in F32"
     );
     ensure!(
-        args.epochs > 0 && args.learning_rate.is_finite() && args.learning_rate > 0.,
+        args.epochs > 0 && valid_scale(args.learning_rate),
         "epochs and learning rate must be positive and finite"
     );
     ensure!(
-        args.temperature.is_finite()
-            && args.temperature > 0.
-            && args.temperature.powi(2).is_finite(),
+        args.temperature > 0. && valid_scale(args.temperature.powi(2)),
         "invalid temperature"
     );
     ensure!(
@@ -298,6 +350,7 @@ fn train(args: Train) -> Result<()> {
             let loss = loss(
                 &student.forward(inputs)?,
                 teacher,
+                None,
                 targets,
                 args.temperature,
                 args.hard_weight,
@@ -310,21 +363,14 @@ fn train(args: Train) -> Result<()> {
         println!("epoch {epoch}: loss {:.6}", total / examples.len() as f64);
     }
 
-    fs::create_dir(&args.output).with_context(|| format!("creating {}", args.output.display()))?;
-    let saved = (|| -> Result<()> {
-        base.save(args.output.join("base.safetensors"))?;
+    save_checkpoint(&args.output, |dir| {
+        save_vars(&base, dir.join("base.safetensors"))?;
         if config.rank.is_some() {
-            adapters.save(args.output.join("adapter.safetensors"))?;
+            save_vars(&adapters, dir.join("adapter.safetensors"))?;
         }
-        serde_json::to_writer_pretty(File::create(args.output.join("config.json"))?, &config)?;
+        serde_json::to_writer_pretty(File::create(dir.join("config.json"))?, &config)?;
         Ok(())
-    })();
-    if let Err(error) = saved {
-        // The directory was created by this invocation.
-        let _ = fs::remove_dir_all(&args.output);
-        return Err(error);
-    }
-    Ok(())
+    })
 }
 
 fn predict(checkpoint: &Path, tokens: &[u32]) -> Result<()> {
@@ -354,6 +400,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Train(args) => train(args),
         Command::GenerateText(args) => gguf::generate(args),
+        Command::CacheTeacher(args) => pretrained::cache_teacher(args),
         Command::ExportGguf {
             model,
             converter,
@@ -386,11 +433,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reject_non_finite_checkpoint_weights() -> Result<()> {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let weight = Tensor::new(&[1., value, 2.], &Device::Cpu)?;
+            assert!(check_weight("projection", &weight).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn soft_loss_is_zero_for_matching_logits() -> Result<()> {
         let logits = Tensor::new(&[[1_f32, -1., 0.], [-1., 0., 1.]], &Device::Cpu)?;
         let targets = Tensor::new(&[0_u32, 2], &Device::Cpu)?;
-        let matching = loss(&logits, &logits, &targets, 2., 0.)?.to_scalar::<f32>()?;
-        let mismatched = loss(&logits.neg()?, &logits, &targets, 2., 0.)?.to_scalar::<f32>()?;
+        let matching = loss(&logits, &logits, None, &targets, 2., 0.)?.to_scalar::<f32>()?;
+        let mismatched =
+            loss(&logits.neg()?, &logits, None, &targets, 2., 0.)?.to_scalar::<f32>()?;
         assert!(matching.abs() < 1e-6);
         assert!(mismatched > 0.1);
         Ok(())

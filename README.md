@@ -46,9 +46,32 @@ distribution, both softened at the same temperature for the KL term. The KL
 term is scaled by temperature squared. Use `--hard-weight 0` for pure
 distillation or `--hard-weight 1` for pure cross-entropy.
 
-The trainer currently keeps the dataset in host memory. For cached distillation,
-the teacher logits are dense, so memory use grows with both sequence length and
-vocabulary size. Training runs in a single process.
+`train` keeps its dataset in memory. `train-hf` and `train-gguf` stream one
+record at a time each epoch. Wrapped Qwen3.5 models first scan for images.
+Dense teacher logits still require memory proportional to sequence length
+times vocabulary size. All trainers check saved weights for non-finite values
+and rename a staging directory into place only after the checkpoint is complete.
+
+### Cache a local teacher
+
+`cache-teacher` runs a supported Hugging Face or Llama GGUF teacher on CPU.
+Supply JSONL with `tokens` or, for Hugging Face, `text`. The command scores
+the supplied sequences and preserves response masks. Use a new output directory.
+
+```sh
+cargo run --locked -- cache-teacher --model models/teacher --data train.jsonl \
+  --output cache --top-k 32
+cargo run --locked -- train-hf --model models/student --data cache/teacher.jsonl \
+  --teacher-tokenizer cache/tokenizer.json --validation-data held-out.jsonl \
+  --output checkpoints/student --lora-rank 8
+```
+
+The cache includes `tokenizer.json` when the teacher directory supplies one.
+Omit `--top-k` for dense logits. With it, each row stores K raw scores in
+`teacher_logits` and corresponding distinct IDs in `teacher_token_ids`.
+Both pretrained trainers renormalize those K scores at training temperature.
+The student softmax still covers its full vocabulary. This approximates dense
+distillation and reduces cache size. The teacher still computes full logits.
 
 ## Train a pretrained student
 
@@ -59,6 +82,21 @@ with a `text` field and tokenizes the text with the student tokenizer. This path
 uses next-token cross-entropy and works with text produced by a teacher with a
 different tokenizer. The cached-logit format above also works with pretrained
 students and requires matching teacher and student token IDs.
+
+For both pretrained trainers, `--hard-weight` defaults to 0.5 on records with
+logits and 1 on records without them. Setting it below 1 explicitly requires
+`teacher_logits` on every record. To check token IDs, pass
+`--teacher-tokenizer /path/to/teacher/tokenizer.json`. This compares the
+token-to-ID mapping with the student's `tokenizer.json` or GGUF token table.
+
+Use `--validation-data` with either pretrained trainer to report held-out
+next-token cross-entropy before training and after each epoch. It averages
+over unmasked target tokens and needs no teacher logits, even for pure KL training.
+
+Set `loss_start` to the zero-based index of the first target token. For
+example, `{"tokens":[1,2,3,4],"loss_start":2}` scores tokens 3 and 4.
+Both losses use this mask. Keep all N−1 teacher rows, including masked rows,
+and count image tokens after expansion.
 
 ```sh
 cargo run --locked -- train-hf --model models/student --data teacher-text.jsonl \
@@ -71,7 +109,7 @@ Omit `--lora-rank` to update all model parameters. LoRA trains query and value
 projections for separate Q/K/V architectures and the fused Q/K/V projection
 for Phi-3. The output directory contains merged Hugging Face weights that can
 be reloaded for inference or another training run. Training uses F32 weights
-and activations by default on CPU and keeps the tokenized dataset in memory. Select CUDA with
+and activations by default on CPU. Select CUDA with
 `cargo run --locked --features cuda -- train-hf ... --cuda` on a machine with
 a supported CUDA toolkit and device.
 
@@ -138,7 +176,8 @@ python tests/qwen35_smoke.py
 Prepare one JSONL manifest row per sequence, with image paths relative to the
 manifest. The tokenized prompt should contain the checkpoint's usual vision
 start, image pad, and vision end markers. Supply one image pad for each image.
-The manifest accepts either `text` or pretokenized `tokens`.
+The manifest accepts either `text` or pretokenized `tokens`. For response-only
+training, use `prompt_bytes` with text or set `loss_start` in the expanded sequence.
 
 ```json
 {"text":"<|vision_start|><|image_pad|><|vision_end|> Describe the image. A red square.","images":["red.png"]}
@@ -190,7 +229,10 @@ and tied output embeddings.
 
 Start a compatible `llama-server` with the GGUF teacher, then pass a JSONL file
 with one `{"prompt":"..."}` record per line. The generator writes the prompt
-followed by the completion in each `text` record.
+followed by the completion in each `text` record. By default `train-hf` scores
+both. Add `--response-only` to `generate-text` to include the UTF-8 prompt
+length in `prompt_bytes`. Training then starts at the first target token
+that extends past the prompt. Use either `prompt_bytes` or `loss_start`.
 
 ```sh
 llama-server --model teacher.gguf --port 3000

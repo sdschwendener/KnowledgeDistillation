@@ -20,6 +20,9 @@ pub struct Generate {
     output: PathBuf,
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
+    /// Mark the prompt as context so train-hf learns only from the completion.
+    #[arg(long)]
+    response_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +37,8 @@ struct Completion {
 
 #[derive(Serialize)]
 struct Text {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_bytes: Option<usize>,
     text: String,
 }
 
@@ -108,6 +113,7 @@ pub fn generate(args: Generate) -> Result<()> {
             serde_json::to_writer(
                 &mut out,
                 &Text {
+                    prompt_bytes: args.response_only.then_some(prompt.prompt.len()),
                     text: prompt.prompt + &completion.content,
                 },
             )?;

@@ -33,12 +33,28 @@ def prepare(model, manifest, output):
                 paths = row["images"]
                 if ("text" in row) == ("tokens" in row):
                     raise ValueError(f"line {n}: supply exactly one of text or tokens")
+                first = None
+                if "prompt_bytes" in row and ("text" not in row or "loss_start" in row):
+                    raise ValueError(f"line {n}: prompt_bytes requires text without loss_start")
                 if "text" in row:
                     if tokenizer is None:
                         tokenizer = Tokenizer.from_file(str(model / "tokenizer.json"))
                         tokenizer.no_truncation()
                         tokenizer.no_padding()
-                    ids = tokenizer.encode(row["text"]).ids
+                    encoded = tokenizer.encode(row["text"])
+                    ids = encoded.ids
+                    if "prompt_bytes" in row:
+                        text = row["text"].encode()
+                        boundary = row["prompt_bytes"]
+                        if not 0 <= boundary < len(text):
+                            raise ValueError(f"line {n}: invalid prompt length")
+                        # Python tokenizer offsets count characters, not UTF-8 bytes.
+                        offset = len(text[:boundary].decode())
+                        first = next(
+                            (i for i, (_, end) in enumerate(encoded.offsets) if end > offset), None
+                        )
+                        if first is None:
+                            raise ValueError(f"line {n}: no completion tokens")
                 else:
                     ids = row["tokens"]
                 if not paths or ids.count(sentinel) != len(paths):
@@ -46,7 +62,9 @@ def prepare(model, manifest, output):
                         f"line {n}: expected one image placeholder per image path"
                     )
                 tokens, patches = [], []
-                for token in ids:
+                for index, token in enumerate(ids):
+                    if index == first:
+                        row["loss_start"] = max(1, len(tokens))
                     if token != sentinel:
                         tokens.append(token)
                         continue
@@ -65,6 +83,9 @@ def prepare(model, manifest, output):
                         }
                     )
                 record = {"tokens": tokens, "images": patches}
+                for key in ("loss_start", "teacher_token_ids"):
+                    if key in row:
+                        record[key] = row[key]
                 if "teacher_logits" in row:
                     if len(row["teacher_logits"]) != len(tokens) - 1:
                         raise ValueError(

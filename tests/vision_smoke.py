@@ -85,9 +85,13 @@ def run(root):
         im.save(root / (label + ".png"))
     manifest = root / "manifest.jsonl"
     manifest.write_text(
-        json.dumps({"tokens": ids, "images": ["red.png"]})
+        json.dumps({"tokens": ids, "images": ["red.png"], "loss_start": 2})
         + "\n"
-        + json.dumps({"text": " ".join(f"t{i}" for i in ids), "images": ["blue.png"]})
+        + json.dumps({
+            "text": " ".join(f"t{i}" for i in ids),
+            "images": ["blue.png"],
+            "prompt_bytes": len(b"t1 t43 t45 t44"),
+        })
         + "\n"
     )
     data = root / "prepared.jsonl"
@@ -105,6 +109,7 @@ def run(root):
         check=True,
     )
     records = [json.loads(l) for l in data.read_text().splitlines()]
+    assert [row["loss_start"] for row in records] == [2, 9]
 
     def expected(hf, row):
         tokens = torch.tensor([row["tokens"]])
@@ -160,6 +165,7 @@ def run(root):
     )
     assert rejected.returncode and b"placeholder count" in rejected.stderr
     mask = torch.tensor(records[0]["tokens"][1:]) != 45
+    mask[:records[0]["loss_start"] - 1] = False
     ce = torch.nn.functional.cross_entropy(
         refs[0][:-1][mask], torch.tensor(records[0]["tokens"][1:])[mask]
     ).item()

@@ -1,13 +1,13 @@
 use crate::quantized;
-use crate::{check_ids, decoder, deepseek, loss, qwen35, vision};
+use crate::{check_ids, decoder, deepseek, loss, qwen35, valid_scale, vision};
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Tensor, safetensors};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::{Component, Path, PathBuf},
 };
 use tokenizers::Tokenizer;
@@ -18,6 +18,12 @@ pub struct Train {
     model: PathBuf,
     #[arg(long)]
     data: PathBuf,
+    /// Report held-out next-token cross-entropy before training and after each epoch.
+    #[arg(long)]
+    validation_data: Option<PathBuf>,
+    /// Verify the teacher's tokenizer.json token-to-ID mapping against the student.
+    #[arg(long)]
+    teacher_tokenizer: Option<PathBuf>,
     #[arg(long)]
     output: PathBuf,
     #[arg(long, default_value_t = 128)]
@@ -32,8 +38,9 @@ pub struct Train {
     lora_alpha: f64,
     #[arg(long, default_value_t = 2.)]
     temperature: f64,
-    #[arg(long, default_value_t = 0.5)]
-    hard_weight: f64,
+    /// Cross-entropy weight. Defaults to 0.5 with teacher logits and 1 without.
+    #[arg(long)]
+    hard_weight: Option<f64>,
     #[arg(long)]
     cuda: bool,
     /// Qwen3.5 weight precision. Defaults to BF16 on CUDA for LoRA and F32 otherwise.
@@ -54,6 +61,13 @@ enum Config {
 }
 
 impl Config {
+    fn qwen(&self) -> Option<&qwen35::Config> {
+        match self {
+            Self::Qwen35(c) => Some(c),
+            _ => None,
+        }
+    }
+
     fn fp8(&self) -> Option<&crate::fp8::Config> {
         match self {
             Self::Deepseek(c) => c.quantization_config.as_ref(),
@@ -252,15 +266,18 @@ fn read_shards(
 struct Record {
     text: Option<String>,
     tokens: Option<Vec<u32>>,
+    prompt_bytes: Option<usize>,
+    loss_start: Option<usize>,
     teacher_logits: Option<Vec<Vec<f32>>>,
+    teacher_token_ids: Option<Vec<Vec<u32>>>,
     #[serde(default)]
     images: Vec<vision::Image>,
 }
 
 struct Example {
-    inputs: Tensor,
-    targets: Tensor,
-    teacher: Option<Tensor>,
+    tokens: Vec<u32>,
+    loss_start: usize,
+    teacher: Option<(Tensor, Option<Tensor>)>,
     image: Option<vision::Input>,
     loss_rows: Option<Tensor>,
 }
@@ -287,21 +304,35 @@ fn image_input(
 }
 
 fn read_examples(
-    args: &Train,
+    model: &Path,
+    context: usize,
+    data: &Path,
     vocab: usize,
-    device: &Device,
     config: Option<&qwen35::Config>,
-) -> Result<Vec<Example>> {
+    mut process: impl FnMut(Example) -> Result<()>,
+) -> Result<()> {
+    let device = &Device::Cpu;
     let mut tokenizer = None;
-    let file = File::open(&args.data)?;
-    let mut examples = Vec::new();
+    let file = File::open(data).with_context(|| format!("opening {}", data.display()))?;
+    let mut empty = true;
     for (index, line) in BufReader::new(file).lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let example = (|| -> Result<_> {
+        (|| -> Result<_> {
             let record: Record = serde_json::from_str(&line)?;
+            drop(line);
+            ensure!(
+                record.teacher_token_ids.is_none() || record.teacher_logits.is_some(),
+                "teacher_token_ids requires teacher_logits"
+            );
+            ensure!(
+                record.prompt_bytes.is_none()
+                    || (record.text.is_some() && record.loss_start.is_none()),
+                "prompt_bytes requires text and cannot be combined with loss_start"
+            );
+            let mut first_target = record.loss_start.unwrap_or(1);
             let tokens = match (record.tokens, record.text) {
                 (Some(tokens), None) => tokens,
                 (None, Some(text)) => {
@@ -309,9 +340,9 @@ fn read_examples(
                         record.images.is_empty(),
                         "prepared images require token IDs"
                     );
-                    ensure!(!args.model.is_file(), "GGUF training requires token IDs");
+                    ensure!(!model.is_file(), "GGUF requires token IDs");
                     if tokenizer.is_none() {
-                        let mut loaded = Tokenizer::from_file(args.model.join("tokenizer.json"))
+                        let mut loaded = Tokenizer::from_file(model.join("tokenizer.json"))
                             .map_err(anyhow::Error::msg)?;
                         loaded.with_padding(None);
                         loaded.with_truncation(None).map_err(anyhow::Error::msg)?;
@@ -320,15 +351,32 @@ fn read_examples(
                     let encoded = tokenizer
                         .as_ref()
                         .unwrap()
-                        .encode(text, true)
+                        .encode(text.as_str(), true)
                         .map_err(anyhow::Error::msg)?;
+                    if let Some(boundary) = record.prompt_bytes {
+                        ensure!(
+                            text.is_char_boundary(boundary),
+                            "invalid prompt byte boundary"
+                        );
+                        // Tokenize once so subwords spanning the boundary keep their original IDs.
+                        first_target = encoded
+                            .get_offsets()
+                            .iter()
+                            .position(|&(_, end)| end > boundary)
+                            .context("no completion tokens")?
+                            .max(1);
+                    }
                     encoded.get_ids().to_vec()
                 }
                 _ => anyhow::bail!("supply exactly one of tokens or text"),
             };
             ensure!(tokens.len() >= 2, "expected at least two tokens");
             let length = tokens.len() - 1;
-            check_ids(&tokens[..length], vocab, args.context)?;
+            ensure!(
+                (1..=length).contains(&first_target),
+                "loss_start must be between 1 and {length}"
+            );
+            check_ids(&tokens[..length], vocab, context)?;
             ensure!(
                 (tokens[length] as usize) < vocab,
                 "target token outside vocabulary"
@@ -336,18 +384,35 @@ fn read_examples(
             let teacher = record
                 .teacher_logits
                 .map(|rows| -> Result<_> {
+                    let mut width = vocab;
+                    let mut ids = None;
+                    if let Some(indices) = record.teacher_token_ids {
+                        width = indices.first().map_or(0, Vec::len);
+                        ensure!(
+                            (1..=vocab).contains(&width) && indices.len() == length,
+                            "invalid teacher_token_ids shape"
+                        );
+                        let mut seen = HashSet::with_capacity(width);
+                        for row in &indices {
+                            seen.clear();
+                            ensure!(
+                                row.len() == width
+                                    && row
+                                        .iter()
+                                        .all(|&id| (id as usize) < vocab && seen.insert(id)),
+                                "expected distinct, in-range teacher token IDs per row"
+                            );
+                        }
+                        ids = Some(Tensor::new(indices, device)?);
+                    }
                     ensure!(
                         rows.len() == length
                             && rows
                                 .iter()
-                                .all(|row| row.len() == vocab && row.iter().all(|x| x.is_finite())),
+                                .all(|row| row.len() == width && row.iter().all(|x| x.is_finite())),
                         "invalid teacher logit shape or value"
                     );
-                    Ok(Tensor::from_vec(
-                        rows.into_iter().flatten().collect(),
-                        (length, vocab),
-                        device,
-                    )?)
+                    Ok((Tensor::new(rows, device)?, ids))
                 })
                 .transpose()?;
             let image = image_input(record.images, &tokens[..length], config)?;
@@ -356,13 +421,14 @@ fn read_examples(
                 sentinel != Some(tokens[length]),
                 "a training sequence cannot end inside an image"
             );
-            let loss_rows = if image.is_some() {
+            let loss_rows = if image.is_some() || first_target > 1 {
                 let ids: Vec<_> = tokens[1..]
                     .iter()
                     .enumerate()
+                    .skip(first_target - 1)
                     .filter_map(|(i, &id)| (Some(id) != sentinel).then_some(i as u32))
                     .collect();
-                ensure!(!ids.is_empty(), "image record has no text targets");
+                ensure!(!ids.is_empty(), "record has no text targets");
                 Some(Tensor::new(ids.as_slice(), device)?)
             } else {
                 None
@@ -370,37 +436,145 @@ fn read_examples(
             Ok(Example {
                 image,
                 loss_rows,
-                inputs: Tensor::new(&tokens[..length], device)?,
-                targets: Tensor::new(&tokens[1..], device)?,
+                tokens,
+                loss_start: first_target,
                 teacher,
             })
         })()
-        .with_context(|| format!("{}:{}", args.data.display(), index + 1))?;
-        examples.push(example);
+        .and_then(&mut process)
+        .with_context(|| format!("{}:{}", data.display(), index + 1))?;
+        empty = false;
     }
-    ensure!(!examples.is_empty(), "dataset is empty");
-    Ok(examples)
+    ensure!(!empty, "empty dataset: {}", data.display());
+    Ok(())
+}
+
+#[derive(clap::Args)]
+pub struct Cache {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long)]
+    data: PathBuf,
+    /// New directory for teacher.jsonl and the HF tokenizer when available.
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long, default_value_t = 128)]
+    context: usize,
+    /// Retain only the highest-scoring K tokens per target. Defaults to all logits.
+    #[arg(long)]
+    top_k: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct Cached {
+    tokens: Vec<u32>,
+    loss_start: usize,
+    teacher_logits: Vec<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    teacher_token_ids: Option<Vec<Vec<u32>>>,
+}
+
+pub fn cache_teacher(args: Cache) -> Result<()> {
+    ensure!(
+        !args.output.try_exists()?,
+        "output directory already exists"
+    );
+    let cpu = &Device::Cpu;
+    let cache = |vocab, qwen, forward: &dyn Fn(&Tensor) -> candle_core::Result<Tensor>| {
+        ensure!(
+            args.top_k.is_none_or(|k| (1..=vocab).contains(&k)),
+            "top-k must be between 1 and {vocab}"
+        );
+        crate::save_checkpoint(&args.output, |dir| {
+            let mut out = BufWriter::new(File::create(dir.join("teacher.jsonl"))?);
+            let tokenizer = args.model.join("tokenizer.json");
+            if tokenizer.is_file() {
+                fs::copy(tokenizer, dir.join("tokenizer.json"))?;
+            }
+            let write = |example: Example| -> Result<()> {
+                ensure!(
+                    example.image.is_none() && example.teacher.is_none(),
+                    "cache input requires text or tokens without images or teacher logits"
+                );
+                let tokens = example.tokens;
+                let inputs = Tensor::new(&tokens[..tokens.len() - 1], cpu)?;
+                let logits = forward(&inputs)?;
+                crate::check_weight("teacher logits", &logits)?;
+                let (scores, ids) = match args.top_k {
+                    Some(k) => {
+                        let ids = logits
+                            .arg_sort_last_dim(false)?
+                            .narrow(1, 0, k)?
+                            .contiguous()?;
+                        (logits.gather(&ids, 1)?, Some(ids.to_vec2()?))
+                    }
+                    None => (logits, None),
+                };
+                let row = Cached {
+                    tokens,
+                    loss_start: example.loss_start,
+                    teacher_logits: scores.to_vec2()?,
+                    teacher_token_ids: ids,
+                };
+                serde_json::to_writer(&mut out, &row)?;
+                Ok(writeln!(out)?)
+            };
+            read_examples(&args.model, args.context, &args.data, vocab, qwen, write)?;
+            Ok(out.flush()?)
+        })
+    };
+    if args.model.is_file() {
+        let model = quantized::Decoder::load(&args.model, args.context, None)?;
+        return cache(model.vocab, None, &|ids| model.forward(ids));
+    }
+    let config = read_config(&args.model)?;
+    let weights = read_weights(&args.model, &config)?;
+    let base = VarBuilder::from_tensors(weights.clone(), DType::F32, cpu);
+    let model = Student::new(&config, base, None, args.context, &weights, false)?;
+    cache(config.vocab(), config.qwen(), &|ids| {
+        model.forward(ids, None)
+    })
 }
 
 fn validate(args: &Train) -> Result<()> {
     ensure!(
-        args.epochs > 0 && args.learning_rate.is_finite() && args.learning_rate > 0.,
+        args.epochs > 0 && valid_scale(args.learning_rate),
         "invalid epochs or learning rate"
     );
     ensure!(
-        args.lora_rank != Some(0) && args.lora_alpha.is_finite() && args.lora_alpha > 0.,
+        args.lora_rank != Some(0)
+            && valid_scale(args.lora_alpha / args.lora_rank.unwrap_or(1) as f64),
         "invalid LoRA rank or alpha"
     );
     ensure!(
         args.temperature > 0.
-            && args.temperature.powi(2).is_finite()
-            && (0. ..=1.).contains(&args.hard_weight),
+            && valid_scale(args.temperature.powi(2))
+            && args.hard_weight.is_none_or(|w| (0. ..=1.).contains(&w)),
         "invalid temperature or hard weight"
     );
     ensure!(
         !args.output.try_exists()?,
         "output directory already exists"
     );
+    if let Some(path) = &args.teacher_tokenizer {
+        let load = |path: &Path| Tokenizer::from_file(path).map_err(anyhow::Error::msg);
+        let teacher = load(path)?.get_vocab(true);
+        let student = if args.model.is_dir() {
+            load(&args.model.join("tokenizer.json"))?.get_vocab(true)
+        } else {
+            let mut file = BufReader::new(File::open(&args.model)?);
+            let gguf = candle_core::quantized::gguf_file::Content::read(&mut file)?;
+            gguf.metadata
+                .get("tokenizer.ggml.tokens")
+                .context("missing GGUF tokenizer vocabulary")?
+                .to_vec()?
+                .iter()
+                .enumerate()
+                .map(|(id, token)| Ok((token.to_string()?.clone(), id as u32)))
+                .collect::<candle_core::Result<HashMap<_, _>>>()?
+        };
+        ensure!(teacher == student, "teacher and student token IDs differ");
+    }
     Ok(())
 }
 
@@ -417,13 +591,25 @@ pub fn train(args: Train) -> Result<()> {
         "full fine-tuning requires F32"
     );
     let device = execution_device(args.cuda)?;
-    let qwen = match &config {
-        Config::Qwen35(c) => Some(c.as_ref()),
-        _ => None,
-    };
-    let examples = read_examples(&args, config.vocab(), &Device::Cpu, qwen)?;
-    // Load on the host. A wrapped checkpoint also contains vision and MTP tensors
-    // that are carried through export without using accelerator memory.
+    let qwen = config.qwen();
+    // A mixed dataset needs the vision tower even if its first record is text.
+    let mut with_images = false;
+    if qwen.is_some_and(|c| c.vision.is_some()) {
+        for data in std::iter::once(&args.data).chain(&args.validation_data) {
+            read_examples(
+                &args.model,
+                args.context,
+                data,
+                config.vocab(),
+                qwen,
+                |example| {
+                    with_images |= example.image.is_some();
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    // Keep unused vision and MTP weights on the host for export.
     let mut weights = read_weights(&args.model, &config)?;
     let base_vars = VarMap::new();
     let adapters = VarMap::new();
@@ -441,7 +627,7 @@ pub fn train(args: Train) -> Result<()> {
             .map(|rank| (vars(&adapters), rank, args.lora_alpha)),
         args.context,
         &weights,
-        examples.iter().any(|e| e.image.is_some()),
+        with_images,
     )?;
     if !frozen {
         let store = base_vars.data().lock().unwrap();
@@ -457,9 +643,14 @@ pub fn train(args: Train) -> Result<()> {
     } else {
         base_vars.all_vars()
     };
-    optimize(&args, &examples, parameters, &device, |ids, image| {
-        student.forward(ids, image)
-    })?;
+    optimize(
+        &args,
+        config.vocab(),
+        qwen,
+        parameters,
+        &device,
+        |ids, image| student.forward(ids, image),
+    )?;
     if frozen {
         student.merge_adapters(&mut weights)?;
     } else {
@@ -479,15 +670,17 @@ pub fn train(args: Train) -> Result<()> {
         // Avoid exporting a stale, redundant LM head from a tied checkpoint.
         weights.remove("lm_head.weight");
     }
-    fs::create_dir(&args.output)?;
-    let result = (|| -> Result<()> {
+    crate::save_checkpoint(&args.output, |dir| {
+        for (name, weight) in &weights {
+            crate::check_weight(name, weight)?;
+        }
         ::safetensors::tensor::serialize_to_file(
             weights,
             &Some(HashMap::from([("format".to_owned(), "pt".to_owned())])),
-            &args.output.join("model.safetensors"),
+            &dir.join("model.safetensors"),
         )?;
         let cfg = args.model.join("config.json");
-        let dest = args.output.join("config.json");
+        let dest = dir.join("config.json");
         if config.fp8().is_some() {
             let mut json: serde_json::Value = serde_json::from_reader(File::open(cfg)?)?;
             let object = json.as_object_mut().context("invalid checkpoint config")?;
@@ -515,7 +708,7 @@ pub fn train(args: Train) -> Result<()> {
         ] {
             let source = args.model.join(name);
             if source.is_file() {
-                fs::copy(source, args.output.join(name))?;
+                fs::copy(source, dir.join(name))?;
             }
         }
         // Some publisher tokenizers and auto_map configurations refer to local
@@ -529,20 +722,17 @@ pub fn train(args: Train) -> Result<()> {
                     Some("py" | "tiktoken")
                 )
             {
-                fs::copy(&path, args.output.join(entry.file_name()))?;
+                fs::copy(&path, dir.join(entry.file_name()))?;
             }
         }
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&args.output);
-    }
-    result
+    })
 }
 
 fn optimize(
     args: &Train,
-    examples: &[Example],
+    vocab: usize,
+    config: Option<&qwen35::Config>,
     parameters: Vec<candle_core::Var>,
     device: &Device,
     forward: impl Fn(&Tensor, Option<&vision::Input>) -> candle_core::Result<Tensor>,
@@ -554,10 +744,16 @@ fn optimize(
             ..Default::default()
         },
     )?;
-    for epoch in 1..=args.epochs {
+    let mut pass = |data: &Path, training: bool| -> Result<f64> {
         let mut total = 0.;
-        for example in examples {
-            let logits = forward(&example.inputs.to_device(device)?, example.image.as_ref())?;
+        let mut count = 0;
+        read_examples(&args.model, args.context, data, vocab, config, |example| {
+            ensure!(
+                !training || example.teacher.is_some() || args.hard_weight.is_none_or(|w| w == 1.),
+                "--hard-weight below 1 requires teacher_logits on every training record"
+            );
+            let inputs = &example.tokens[..example.tokens.len() - 1];
+            let logits = forward(&Tensor::new(inputs, device)?, example.image.as_ref())?;
             let select = |t: &Tensor| -> candle_core::Result<Tensor> {
                 let t = t.to_device(device)?;
                 match &example.loss_rows {
@@ -566,23 +762,37 @@ fn optimize(
                 }
             };
             let logits = select(&logits)?;
-            let targets = select(&example.targets)?;
+            let targets = select(&Tensor::new(&example.tokens[1..], device)?)?;
             let objective = match &example.teacher {
-                Some(teacher) => loss(
+                Some((teacher, ids)) if training && args.hard_weight != Some(1.) => loss(
                     &logits,
                     &select(teacher)?,
+                    ids.as_ref().map(select).transpose()?.as_ref(),
                     &targets,
                     args.temperature,
-                    args.hard_weight,
+                    args.hard_weight.unwrap_or(0.5),
                 )?,
-                None => candle_nn::loss::cross_entropy(&logits, &targets)?,
+                _ => candle_nn::loss::cross_entropy(&logits, &targets)?,
             };
             let value = objective.to_scalar::<f32>()?;
-            ensure!(value.is_finite(), "non-finite loss in epoch {epoch}");
-            optimizer.backward_step(&objective)?;
-            total += f64::from(value);
+            ensure!(value.is_finite(), "non-finite loss");
+            if training {
+                optimizer.backward_step(&objective)?;
+            }
+            let weight = if training { 1 } else { targets.elem_count() };
+            total += f64::from(value) * weight as f64;
+            count += weight;
+            Ok(())
+        })?;
+        Ok(total / count as f64)
+    };
+    for epoch in 0..=args.epochs {
+        if epoch > 0 {
+            println!("epoch {epoch}: loss {:.6}", pass(&args.data, true)?);
         }
-        println!("epoch {epoch}: loss {:.6}", total / examples.len() as f64);
+        if let Some(data) = &args.validation_data {
+            println!("epoch {epoch}: validation CE {:.6}", pass(data, false)?);
+        }
     }
     Ok(())
 }
@@ -633,14 +843,7 @@ fn prediction(
     let weights = read_weights(model, &config)?;
 
     let base = VarBuilder::from_tensors(weights.clone(), dtype, &device);
-    let image = image_input(
-        images,
-        tokens,
-        match &config {
-            Config::Qwen35(c) => Some(c.as_ref()),
-            _ => None,
-        },
-    )?;
+    let image = image_input(images, tokens, config.qwen())?;
     let student = Student::new(&config, base, None, tokens.len(), &weights, image.is_some())?;
     let logits = student
         .forward(&Tensor::new(tokens, &device)?, image.as_ref())?
@@ -668,28 +871,24 @@ pub fn train_gguf(args: Train) -> Result<()> {
     let vb = VarBuilder::from_varmap(&adapters, DType::F32, device);
     let model =
         quantized::Decoder::load(&args.model, args.context, Some((vb, rank, args.lora_alpha)))?;
-    let examples = read_examples(&args, model.vocab, device, None)?;
     let config = quantized::AdapterConfig {
         rank,
         alpha: args.lora_alpha,
         base_sha256: quantized::digest(&args.model)?,
     };
-    optimize(&args, &examples, adapters.all_vars(), device, |ids, _| {
-        model.forward(ids)
-    })?;
-    fs::create_dir(&args.output)?;
-    let result = (|| -> Result<()> {
-        adapters.save(args.output.join("adapter.safetensors"))?;
-        serde_json::to_writer_pretty(
-            File::create(args.output.join("adapter_config.json"))?,
-            &config,
-        )?;
+    optimize(
+        &args,
+        model.vocab,
+        None,
+        adapters.all_vars(),
+        device,
+        |ids, _| model.forward(ids),
+    )?;
+    crate::save_checkpoint(&args.output, |dir| {
+        crate::save_vars(&adapters, dir.join("adapter.safetensors"))?;
+        serde_json::to_writer_pretty(File::create(dir.join("adapter_config.json"))?, &config)?;
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&args.output);
-    }
-    result
+    })
 }
 
 pub fn predict_gguf(path: &Path, adapter: Option<&Path>, tokens: &[u32]) -> Result<()> {
@@ -700,8 +899,7 @@ pub fn predict_gguf(path: &Path, adapter: Option<&Path>, tokens: &[u32]) -> Resu
                 serde_json::from_reader(File::open(dir.join("adapter_config.json"))?)?;
             ensure!(
                 c.rank > 0
-                    && c.alpha > 0.
-                    && c.alpha.is_finite()
+                    && valid_scale(c.alpha / c.rank as f64)
                     && c.base_sha256 == quantized::digest(path)?,
                 "invalid adapter or GGUF base SHA-256 mismatch"
             );

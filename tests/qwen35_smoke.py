@@ -180,20 +180,57 @@ def check(binary, directory):
         logits(tied.float(), ids)[-1], atol=3e-5, rtol=1e-4,
     )
     text_data = directory / "text.jsonl"
-    text_data.write_text(json.dumps({"text": " ".join(f"t{i}" for i in ids)}) + "\n")
+    sample = " ".join(f"t{i}" for i in ids)
+    prompt = " ".join(f"t{i}" for i in ids[:5])
+    text_data.write_text(json.dumps({"text": sample, "prompt_bytes": len(prompt.encode())}) + "\n")
     bf16_output = directory / "merged-bf16"
-    subprocess.run(
-        [binary, "train-hf", "--model", str(tied_source), "--data", str(text_data),
-         "--output", str(bf16_output), "--context", "48", "--epochs", "2",
-         "--lora-rank", "4", "--learning-rate", "0.025"],
-        check=True,
+    command = [
+        binary, "train-hf", "--model", str(tied_source), "--data", str(text_data),
+        "--output", str(bf16_output), "--context", "48", "--lora-rank", "4",
+    ]
+    for flag, value, error in [
+        ("--hard-weight", "0", "teacher_logits"),
+        ("--learning-rate", "1e40", "learning rate"),
+        ("--temperature", "1e-30", "temperature"),
+        ("--lora-alpha", "1e-60", "LoRA"),
+    ]:
+        failed = subprocess.run(command + [flag, value], capture_output=True, text=True)
+        assert failed.returncode and error in failed.stderr and not bf16_output.exists()
+    result = subprocess.check_output(
+        command + ["--epochs", "2", "--learning-rate", "0.025"], text=True,
     )
+    student = logits(tied, ids)[4:-1]
+    expected_ce = F.cross_entropy(student, torch.tensor(ids[5:])).item()
+    assert math.isclose(float(result.splitlines()[0].split()[-1]), expected_ce, abs_tol=3e-6)
     original = load_file(tied_source / "model.safetensors")
     tuned = load_file(bf16_output / "model.safetensors")
     assert tuned.keys() == original.keys()
     assert all(tuned[key].dtype == value.dtype for key, value in original.items())
     assert {key for key, value in tuned.items() if not torch.equal(value, original[key])} == expected_changes
     print("Verified LoRA on BF16-stored weights and a tied LM head with a nested config", flush=True)
+
+    cache = directory / "cache"
+    subprocess.run(
+        [binary, "cache-teacher", "--model", source, "--data", text_data,
+         "--output", cache, "--context", "48", "--top-k", "5"], check=True,
+    )
+    data = cache / "teacher.jsonl"
+    row = json.loads(data.read_text())
+    assert row["tokens"] == ids and row["loss_start"] == 5
+    values, indices = expected[:-1].topk(5)
+    torch.testing.assert_close(torch.tensor(row["teacher_logits"]), values)
+    assert row["teacher_token_ids"] == indices.tolist()
+    result = subprocess.check_output(
+        [binary, "train-hf", "--model", tied_source, "--data", data,
+         "--teacher-tokenizer", cache / "tokenizer.json", "--validation-data", text_data,
+         "--output", directory / "sparse", "--context", "48", "--lora-rank", "4",
+         "--hard-weight", "0"], text=True,
+    )
+    baseline, loss, final = [float(line.split()[-1]) for line in result.splitlines()]
+    student_log = (student / 2).log_softmax(-1).gather(1, indices[4:])
+    kl = F.kl_div(student_log, (values[4:] / 2).softmax(-1), reduction="batchmean")
+    assert math.isclose(baseline, expected_ce, abs_tol=3e-6) and math.isfinite(final)
+    assert math.isclose(loss, 4 * kl.item(), abs_tol=3e-6)
 
 
 if __name__ == "__main__":
